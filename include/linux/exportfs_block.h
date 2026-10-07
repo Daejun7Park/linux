@@ -43,13 +43,20 @@ struct exportfs_block_ops {
 
 	/*
 	 * Map blocks for direct block access.
-	 * If @write is %true, also allocate the blocks for the range if needed.
-	 * The mapping returned must contain @offset. It may start before
-	 * @offset and may end before or after @offset + @len.
+	 * If @write is %true, allocate any hole in the range mapped, so that no
+	 * mapping is a hole. No mapping may be IOMAP_DELALLOC. @len and
+	 * *@nr_iomaps are at least one. Return no mapping that starts at or
+	 * past the maximum file size. @offset may be negative or past it, and
+	 * @offset + @len may lie past it or wrap. On success, fill in between
+	 * one and *@nr_iomaps mappings and set *@nr_iomaps to their number. On
+	 * error, the mappings and *@nr_iomaps are undefined. The first mapping
+	 * must contain @offset, and each further one the offset at which the
+	 * one before it ends. A mapping may start before that offset. Only the
+	 * last one may reach @offset + @len, and it may end before or after it.
 	 */
 	int (*map_blocks)(struct inode *inode, loff_t offset, u64 len,
-			struct iomap *iomap, bool write,
-			u32 *device_generation);
+			struct iomap *iomaps, unsigned int *nr_iomaps,
+			bool write, u32 *device_generation);
 
 	/*
 	 * Commit blocks previously handed out by ->map_blocks and written to by

@@ -148,13 +148,13 @@ xfs_fs_map_extent(
 	/*
 	 * Map to the end of the extent that covers the start of the range,
 	 * so that a client doing I/O in pieces gets a layout it can use for
-	 * the pieces that follow.  Never map anything before the start of
-	 * the range: nfsd calls in here once per extent of a LAYOUTGET, for
-	 * the range that is left after the previous extent, and the mapping
-	 * can change in between, so a mapping that reaches back can overlap
-	 * one already in the layout.  Don't extend the mapping past EOF
-	 * beyond the range either: xfs_free_eofblocks() can free blocks past
-	 * EOF without breaking the layout.
+	 * the pieces that follow. Never map anything before @offset_fsb:
+	 * the extent there can have merged with the one before it, by the
+	 * allocation of a hole for this layout or by the completion of a
+	 * direct write, and a mapping that reaches back would overlap the
+	 * previous one. Don't extend the mapping past EOF beyond the range
+	 * either: xfs_free_eofblocks() can free blocks past EOF without
+	 * breaking the layout.
 	 */
 	error = xfs_bmapi_read(ip, offset_fsb, end_fsb - offset_fsb,
 				imap, &nimaps, XFS_BMAPI_ENTIRE);
@@ -192,23 +192,29 @@ xfs_fs_map_extent(
 
 /*
  * Get a layout for the pNFS client.
+ *
+ * Map the range, or as much of it as fits into @iomaps, one extent after the
+ * other, each starting where the one before it ends. Holding the iolock and
+ * the invalidate lock across the loop keeps other I/O and page faults from
+ * starting in between.
  */
 static int
 xfs_fs_map_blocks(
 	struct inode		*inode,
 	loff_t			offset,
 	u64			length,
-	struct iomap		*iomap,
+	struct iomap		*iomaps,
+	unsigned int		*nr_iomaps,
 	bool			write,
 	u32			*device_generation)
 {
 	struct xfs_inode	*ip = XFS_I(inode);
 	struct xfs_mount	*mp = ip->i_mount;
-	struct xfs_bmbt_irec	imap;
-	loff_t			limit;
+	unsigned int		nr = 0;
 	int			error = 0;
-	u64			seq;
 	bool			update_inode = false;
+	xfs_fileoff_t		offset_fsb, end_fsb;
+	loff_t			limit;
 
 	if (xfs_is_shutdown(mp))
 		return -EIO;
@@ -270,10 +276,21 @@ xfs_fs_map_blocks(
 				round_up(XFS_ISIZE(ip), mp->m_sb.sb_blocksize),
 				LLONG_MAX, NULL);
 
-	error = xfs_fs_map_extent(ip, XFS_B_TO_FSBT(mp, offset),
-			offset + length, write, &imap, &seq, &update_inode);
-	if (error)
-		goto out_unlock;
+	offset_fsb = XFS_B_TO_FSBT(mp, offset);
+	end_fsb = XFS_B_TO_FSB(mp, (xfs_ufsize_t)offset + length);
+	while (nr < *nr_iomaps && offset_fsb < end_fsb) {
+		struct xfs_bmbt_irec	imap;
+		u64			seq;
+
+		error = xfs_fs_map_extent(ip, offset_fsb, offset + length,
+				write, &imap, &seq, &update_inode);
+		if (error)
+			goto out_unlock;
+		error = xfs_bmbt_to_iomap(ip, &iomaps[nr++], &imap, 0, 0, seq);
+		if (error)
+			goto out_unlock;
+		offset_fsb = imap.br_startoff + imap.br_blockcount;
+	}
 
 	/*
 	 * Blocks past EOF that were allocated for buffered writes, such as
@@ -283,8 +300,7 @@ xfs_fs_map_blocks(
 	 * blocks allocated above.
 	 */
 	if (write && !(ip->i_diflags & XFS_DIFLAG_PREALLOC) &&
-	    imap.br_startoff + imap.br_blockcount >
-	    XFS_B_TO_FSB(mp, XFS_ISIZE(ip)))
+	    offset_fsb > XFS_B_TO_FSB(mp, XFS_ISIZE(ip)))
 		update_inode = true;
 
 	if (update_inode) {
@@ -294,9 +310,9 @@ xfs_fs_map_blocks(
 	}
 	xfs_iunlock(ip, XFS_IOLOCK_EXCL | XFS_MMAPLOCK_EXCL);
 
-	error = xfs_bmbt_to_iomap(ip, iomap, &imap, 0, 0, seq);
+	*nr_iomaps = nr;
 	*device_generation = mp->m_generation;
-	return error;
+	return 0;
 out_unlock:
 	xfs_iunlock(ip, XFS_IOLOCK_EXCL | XFS_MMAPLOCK_EXCL);
 	return error;

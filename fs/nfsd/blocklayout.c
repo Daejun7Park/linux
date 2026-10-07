@@ -20,48 +20,19 @@
 
 
 /*
- * Get an extent from the file system that contains offset. It may start
- * below offset and may end before or after offset + length.
+ * Turn a mapping from the filesystem into an extent of the layout.
  */
 static __be32
-nfsd4_block_map_extent(struct inode *inode, const struct svc_fh *fhp,
-		u64 offset, u64 length, u32 iomode, u64 minlength,
-		struct pnfs_block_extent *bex)
+nfsd4_block_iomap_to_extent(const struct iomap *iomap, u32 iomode,
+		u64 minlength, struct pnfs_block_extent *bex)
 {
-	struct super_block *sb = inode->i_sb;
-	struct iomap iomap;
-	u32 device_generation = 0;
-	bool write;
-	int error;
-
-	/*
-	 * An RW layout with a minlength of zero only gets extents that can
-	 * be returned as READ_WRITE_DATA (RFC 5663, section 2.3.1), so do
-	 * not have the filesystem allocate blocks that would be refused.
-	 */
-	write = iomode != IOMODE_READ && minlength != 0;
-	error = sb->s_export_op->block_ops->map_blocks(inode, offset, length,
-			&iomap, write, &device_generation);
-	if (error) {
-		if (error == -ENXIO)
-			return nfserr_layoutunavailable;
-		return nfserrno(error);
-	}
-
-	if (WARN_ONCE(iomap.offset > offset ||
-		      offset - iomap.offset >= iomap.length,
-		      "pnfsd: %s ino %llu: filesystem returned extent %lld+%llu for offset %llu\n",
-		      sb->s_id, inode->i_ino, iomap.offset, iomap.length,
-		      offset))
-		return nfserr_layoutunavailable;
-
-	switch (iomap.type) {
+	switch (iomap->type) {
 	case IOMAP_MAPPED:
 		if (iomode == IOMODE_READ)
 			bex->es = PNFS_BLOCK_READ_DATA;
 		else
 			bex->es = PNFS_BLOCK_READWRITE_DATA;
-		bex->soff = iomap.addr;
+		bex->soff = iomap->addr;
 		break;
 	case IOMAP_UNWRITTEN:
 		if (iomode & IOMODE_RW) {
@@ -74,7 +45,7 @@ nfsd4_block_map_extent(struct inode *inode, const struct svc_fh *fhp,
 			}
 
 			bex->es = PNFS_BLOCK_INVALID_DATA;
-			bex->soff = iomap.addr;
+			bex->soff = iomap->addr;
 			break;
 		}
 		fallthrough;
@@ -83,22 +54,18 @@ nfsd4_block_map_extent(struct inode *inode, const struct svc_fh *fhp,
 			bex->es = PNFS_BLOCK_NONE_DATA;
 			break;
 		}
-		/* Not allocated for a minlength of zero, see above. */
+		/* Not allocated for a minlength of zero, see the caller. */
 		if (minlength == 0)
 			return nfserr_layoutunavailable;
 		fallthrough;
 	case IOMAP_DELALLOC:
 	default:
-		WARN(1, "pnfsd: filesystem returned %d extent\n", iomap.type);
+		WARN(1, "pnfsd: filesystem returned %d extent\n", iomap->type);
 		return nfserr_layoutunavailable;
 	}
 
-	error = nfsd4_set_deviceid(&bex->vol_id, fhp, device_generation);
-	if (error)
-		return nfserrno(error);
-
-	bex->foff = iomap.offset;
-	bex->len = iomap.length;
+	bex->foff = iomap->offset;
+	bex->len = iomap->length;
 	return nfs_ok;
 }
 
@@ -111,7 +78,14 @@ nfsd4_block_proc_layoutget(struct svc_rqst *rqstp, struct inode *inode,
 	struct pnfs_block_extent *first_bex, *last_bex;
 	u64 offset = seg->offset, length = seg->length;
 	u32 i, nr_extents_max, block_size = i_blocksize(inode);
+	struct super_block *sb = inode->i_sb;
+	struct nfsd4_deviceid vol_id;
+	struct iomap *iomaps = NULL;
+	u32 device_generation = 0;
+	unsigned int nr_iomaps;
 	__be32 nfserr;
+	bool write;
+	int error;
 
 	if (locks_in_grace(SVC_NET(rqstp)))
 		return nfserr_grace;
@@ -154,23 +128,66 @@ nfsd4_block_proc_layoutget(struct svc_rqst *rqstp, struct inode *inode,
 		goto out_error;
 	bl->nr_extents = nr_extents_max;
 	args->lg_content = bl;
+	iomaps = kvmalloc_objs(*iomaps, nr_extents_max);
+	if (!iomaps)
+		goto out_error;
 
-	for (i = 0; i < bl->nr_extents; i++) {
+	/*
+	 * Get all extents in one call, so that the filesystem maps them in
+	 * one go and each one follows the one before it. An RW layout with a
+	 * minlength of zero only gets extents that can be returned as
+	 * READ_WRITE_DATA (RFC 5663, section 2.3.1), so do not have the
+	 * filesystem allocate blocks that would be refused.
+	 */
+	nr_iomaps = nr_extents_max;
+	write = seg->iomode != IOMODE_READ && args->lg_minlength != 0;
+	error = sb->s_export_op->block_ops->map_blocks(inode, offset, length,
+			iomaps, &nr_iomaps, write, &device_generation);
+	if (error) {
+		if (error == -ENXIO)
+			nfserr = nfserr_layoutunavailable;
+		else
+			nfserr = nfserrno(error);
+		goto out_error;
+	}
+
+	nfserr = nfserr_layoutunavailable;
+	if (WARN_ONCE(!nr_iomaps || nr_iomaps > nr_extents_max,
+		      "pnfsd: %s ino %llu: filesystem returned %u extents for %u\n",
+		      sb->s_id, inode->i_ino, nr_iomaps, nr_extents_max))
+		goto out_error;
+
+	error = nfsd4_set_deviceid(&vol_id, fhp, device_generation);
+	if (error) {
+		nfserr = nfserrno(error);
+		goto out_error;
+	}
+
+	for (i = 0; i < nr_iomaps; i++) {
+		const struct iomap *iomap = iomaps + i;
 		struct pnfs_block_extent *bex = bl->extents + i;
-		u64 bex_length;
 
-		nfserr = nfsd4_block_map_extent(inode, fhp, offset, length,
-				seg->iomode, args->lg_minlength, bex);
-		if (nfserr != nfs_ok)
+		nfserr = nfserr_layoutunavailable;
+		if (WARN_ONCE(iomap->offset > offset ||
+			      offset - iomap->offset >= iomap->length,
+			      "pnfsd: %s ino %llu: filesystem returned extent %lld+%llu for offset %llu\n",
+			      sb->s_id, inode->i_ino, iomap->offset,
+			      iomap->length, offset))
 			goto out_error;
 
+		nfserr = nfsd4_block_iomap_to_extent(iomap, seg->iomode,
+				args->lg_minlength, bex);
+		if (nfserr != nfs_ok)
+			goto out_error;
+		bex->vol_id = vol_id;
+
 		/*
-		 * Each extent after the first was mapped for the range that
-		 * starts where the previous extent ends, but the filesystem
-		 * may return a mapping that starts below that point. Trim
-		 * it, as RFC 5663 section 2.3.1 does not allow extents to
-		 * overlap. nfsd4_block_map_extent() made sure the mapping
-		 * contains offset. NONE_DATA extents have no volume offset.
+		 * Each mapping after the first should start where the previous
+		 * extent ends, but the filesystem may return a mapping that
+		 * starts below that point. Trim it, as RFC 5663 section 2.3.1
+		 * does not allow extents to overlap. The check above made sure
+		 * the mapping contains offset. NONE_DATA extents have no volume
+		 * offset.
 		 */
 		if (i > 0 && bex->foff < offset) {
 			u64 skip = offset - bex->foff;
@@ -180,18 +197,11 @@ nfsd4_block_proc_layoutget(struct svc_rqst *rqstp, struct inode *inode,
 			if (bex->es != PNFS_BLOCK_NONE_DATA)
 				bex->soff += skip;
 		}
-
-		bex_length = bex->len - (offset - bex->foff);
-		/* There is nothing to map past the maximum file size. */
-		if (bex_length >= length ||
-		    bex->foff + bex->len >= inode->i_sb->s_maxbytes) {
-			bl->nr_extents = i + 1;
-			break;
-		}
-
 		offset = bex->foff + bex->len;
-		length -= bex_length;
 	}
+	bl->nr_extents = nr_iomaps;
+	kvfree(iomaps);
+	iomaps = NULL;
 
 	first_bex = bl->extents;
 	last_bex = bl->extents + bl->nr_extents - 1;
@@ -208,6 +218,7 @@ nfsd4_block_proc_layoutget(struct svc_rqst *rqstp, struct inode *inode,
 	return nfs_ok;
 
 out_error:
+	kvfree(iomaps);
 	seg->length = 0;
 	return nfserr;
 }

@@ -20,12 +20,14 @@
 
 
 /*
- * Get a mapping from the file system that contains offset. It may start
- * below offset and may end before or after offset + length.
+ * Map the range in the file system into at most *nr_iomaps mappings. The first
+ * one contains offset and may start below it, and the last one may end before
+ * or after offset + length.
  */
 static __be32
 nfsd4_block_map_range(struct inode *inode, u64 offset, u64 length, u32 iomode,
-		u64 minlength, struct iomap *iomap, u32 *device_generation)
+		u64 minlength, struct iomap *iomaps, unsigned int *nr_iomaps,
+		u32 *device_generation)
 {
 	struct super_block *sb = inode->i_sb;
 	bool write;
@@ -38,12 +40,17 @@ nfsd4_block_map_range(struct inode *inode, u64 offset, u64 length, u32 iomode,
 	 */
 	write = iomode != IOMODE_READ && minlength != 0;
 	error = sb->s_export_op->block_ops->map_blocks(inode, offset, length,
-			iomap, write, device_generation);
+			iomaps, nr_iomaps, write, device_generation);
 	if (error) {
 		if (error == -ENXIO)
 			return nfserr_layoutunavailable;
 		return nfserrno(error);
 	}
+
+	if (WARN_ONCE(!*nr_iomaps,
+		      "pnfsd: %s ino %llu: filesystem returned no extent\n",
+		      sb->s_id, inode->i_ino))
+		return nfserr_layoutunavailable;
 	return nfs_ok;
 }
 
@@ -115,6 +122,9 @@ nfsd4_block_proc_layoutget(struct svc_rqst *rqstp, struct inode *inode,
 	struct pnfs_block_extent *first_bex, *last_bex;
 	u64 offset = seg->offset, length = seg->length;
 	u32 i, nr_extents_max, block_size = i_blocksize(inode);
+	unsigned int nr_iomaps = 0, next = 0;
+	u32 device_generation = 0;
+	struct iomap *iomaps = NULL;
 	__be32 nfserr;
 	int error;
 
@@ -159,21 +169,26 @@ nfsd4_block_proc_layoutget(struct svc_rqst *rqstp, struct inode *inode,
 		goto out_error;
 	bl->nr_extents = nr_extents_max;
 	args->lg_content = bl;
+	iomaps = kvmalloc_objs(*iomaps, nr_extents_max);
+	if (!iomaps)
+		goto out_error;
 
 	for (i = 0; i < bl->nr_extents; i++) {
 		struct pnfs_block_extent *bex = bl->extents + i;
-		u32 device_generation = 0;
-		struct iomap iomap;
 		u64 bex_length;
 
-		nfserr = nfsd4_block_map_range(inode, offset, length,
-				seg->iomode, args->lg_minlength, &iomap,
-				&device_generation);
-		if (nfserr != nfs_ok)
-			goto out_error;
+		if (next == nr_iomaps) {
+			next = 0;
+			nr_iomaps = bl->nr_extents - i;
+			nfserr = nfsd4_block_map_range(inode, offset, length,
+					seg->iomode, args->lg_minlength, iomaps,
+					&nr_iomaps, &device_generation);
+			if (nfserr != nfs_ok)
+				goto out_error;
+		}
 
-		nfserr = nfsd4_block_iomap_to_extent(inode, &iomap, offset,
-				seg->iomode, args->lg_minlength, bex);
+		nfserr = nfsd4_block_iomap_to_extent(inode, &iomaps[next++],
+				offset, seg->iomode, args->lg_minlength, bex);
 		if (nfserr != nfs_ok)
 			goto out_error;
 
@@ -225,9 +240,11 @@ nfsd4_block_proc_layoutget(struct svc_rqst *rqstp, struct inode *inode,
 
 	seg->offset = first_bex->foff;
 	seg->length = last_bex->foff - first_bex->foff + last_bex->len;
+	kvfree(iomaps);
 	return nfs_ok;
 
 out_error:
+	kvfree(iomaps);
 	seg->length = 0;
 	return nfserr;
 }

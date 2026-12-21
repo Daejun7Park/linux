@@ -42,14 +42,21 @@ struct exportfs_block_ops {
 	int (*get_uuid)(struct super_block *sb, u8 *buf, u32 *len, u64 *offset);
 
 	/*
-	 * Map blocks for direct block access.
+	 * Map blocks for direct block access. @len must not be zero. @offset
+	 * may be negative or past the maximum file size, and @offset + @len may
+	 * wrap.
 	 * If @write is %true, also allocate the blocks for the range if needed.
-	 * The mapping returned must contain @offset. It may start before
-	 * @offset and may end before or after @offset + @len.
+	 *
+	 * Fill in at least one and at most *@nr_iomaps mappings, and set
+	 * *@nr_iomaps to their number. The first one must contain @offset, and
+	 * each one after it must start where the previous one ends. The last
+	 * one may end before or after the end of the range, but no mapping may
+	 * follow one that reaches it. Nothing but this call may change the
+	 * block mapping of the file while the mappings are collected.
 	 */
 	int (*map_blocks)(struct inode *inode, loff_t offset, u64 len,
-			struct iomap *iomap, bool write,
-			u32 *device_generation);
+			struct iomap *iomaps, unsigned int *nr_iomaps,
+			bool write, u32 *device_generation);
 
 	/*
 	 * Commit blocks previously handed out by ->map_blocks and written to by

@@ -49,10 +49,12 @@ struct exportfs_block_ops {
 	 *
 	 * Fill in at least one and at most *@nr_iomaps mappings, and set
 	 * *@nr_iomaps to their number. The first one must contain @offset, and
-	 * each one after it must start where the previous one ends. The last
-	 * one may end before or after the end of the range, but no mapping may
-	 * follow one that reaches it. Nothing but this call may change the
-	 * block mapping of the file while the mappings are collected.
+	 * each one after it must start where the previous one ends. Unless the
+	 * array is full, do not stop before the end of the range or the maximum
+	 * file size, as the caller does not call again for the rest. Only the
+	 * last mapping may reach the end of the range, and it may end past it.
+	 * Nothing but this call may change the block mapping of the file while
+	 * the mappings are collected.
 	 */
 	int (*map_blocks)(struct inode *inode, loff_t offset, u64 len,
 			struct iomap *iomaps, unsigned int *nr_iomaps,

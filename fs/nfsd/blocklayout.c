@@ -122,7 +122,7 @@ nfsd4_block_proc_layoutget(struct svc_rqst *rqstp, struct inode *inode,
 	struct pnfs_block_extent *first_bex, *last_bex;
 	u64 offset = seg->offset, length = seg->length;
 	u32 i, nr_extents_max, block_size = i_blocksize(inode);
-	unsigned int nr_iomaps = 0, next = 0;
+	unsigned int nr_iomaps;
 	u32 device_generation = 0;
 	struct iomap *iomaps = NULL;
 	__be32 nfserr;
@@ -167,28 +167,24 @@ nfsd4_block_proc_layoutget(struct svc_rqst *rqstp, struct inode *inode,
 	bl = kzalloc_flex(*bl, extents, nr_extents_max);
 	if (!bl)
 		goto out_error;
-	bl->nr_extents = nr_extents_max;
 	args->lg_content = bl;
 	iomaps = kvmalloc_objs(*iomaps, nr_extents_max);
 	if (!iomaps)
 		goto out_error;
 
-	for (i = 0; i < bl->nr_extents; i++) {
+	nr_iomaps = nr_extents_max;
+	nfserr = nfsd4_block_map_range(inode, offset, length, seg->iomode,
+			args->lg_minlength, iomaps, &nr_iomaps,
+			&device_generation);
+	if (nfserr != nfs_ok)
+		goto out_error;
+	bl->nr_extents = nr_iomaps;
+
+	for (i = 0; i < nr_iomaps; i++) {
 		struct pnfs_block_extent *bex = bl->extents + i;
-		u64 bex_length;
 
-		if (next == nr_iomaps) {
-			next = 0;
-			nr_iomaps = bl->nr_extents - i;
-			nfserr = nfsd4_block_map_range(inode, offset, length,
-					seg->iomode, args->lg_minlength, iomaps,
-					&nr_iomaps, &device_generation);
-			if (nfserr != nfs_ok)
-				goto out_error;
-		}
-
-		nfserr = nfsd4_block_iomap_to_extent(inode, &iomaps[next++],
-				offset, seg->iomode, args->lg_minlength, bex);
+		nfserr = nfsd4_block_iomap_to_extent(inode, &iomaps[i], offset,
+				seg->iomode, args->lg_minlength, bex);
 		if (nfserr != nfs_ok)
 			goto out_error;
 
@@ -199,33 +195,13 @@ nfsd4_block_proc_layoutget(struct svc_rqst *rqstp, struct inode *inode,
 			goto out_error;
 		}
 
-		/*
-		 * Each extent after the first was mapped for the range that
-		 * starts where the previous extent ends, but the filesystem
-		 * may return a mapping that starts below that point. Trim
-		 * it, as RFC 5663 section 2.3.1 does not allow extents to
-		 * overlap. nfsd4_block_iomap_to_extent() made sure the mapping
-		 * contains offset. NONE_DATA extents have no volume offset.
-		 */
-		if (i > 0 && bex->foff < offset) {
-			u64 skip = offset - bex->foff;
-
-			bex->foff = offset;
-			bex->len -= skip;
-			if (bex->es != PNFS_BLOCK_NONE_DATA)
-				bex->soff += skip;
-		}
-
-		bex_length = bex->len - (offset - bex->foff);
-		/* ->map_blocks rejects an offset at or past s_maxbytes. */
-		if (bex_length >= length ||
-		    bex->foff + bex->len >= inode->i_sb->s_maxbytes) {
-			bl->nr_extents = i + 1;
-			break;
+		/* RFC 5663 section 2.3.1 does not allow extents to overlap. */
+		if (WARN_ON_ONCE(i > 0 && bex->foff < offset)) {
+			nfserr = nfserr_layoutunavailable;
+			goto out_error;
 		}
 
 		offset = bex->foff + bex->len;
-		length -= bex_length;
 	}
 
 	first_bex = bl->extents;

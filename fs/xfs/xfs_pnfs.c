@@ -123,6 +123,88 @@ xfs_fs_map_update_inode(
 }
 
 /*
+ * Map the extent of a pNFS layout that starts at @offset, and allocate it first
+ * if it is a hole in a write layout. Set *@update_inode if the inode has to be
+ * updated before the extent is handed out. The mapping may end before or after
+ * the end of the range.
+ */
+static int
+xfs_fs_map_extent(
+	struct xfs_inode	*ip,
+	loff_t			offset,
+	u64			length,
+	bool			write,
+	struct xfs_bmbt_irec	*imap,
+	u64			*seq,
+	bool			*update_inode)
+{
+	struct xfs_mount	*mp = ip->i_mount;
+	int			nimaps = 1;
+	xfs_fileoff_t		offset_fsb, end_fsb;
+	uint			lock_flags;
+	int			error;
+
+	end_fsb = XFS_B_TO_FSB(mp, (xfs_ufsize_t)offset + length);
+	offset_fsb = XFS_B_TO_FSBT(mp, offset);
+
+	lock_flags = xfs_ilock_data_map_shared(ip);
+	/*
+	 * Map to the end of the extent that covers the start of the range,
+	 * so that a client doing I/O in pieces gets a layout it can use for
+	 * the pieces that follow.  Never map anything before the start of
+	 * the range: nfsd calls in here once per extent of a LAYOUTGET, for
+	 * the range that is left after the previous extent, and the mapping
+	 * can change in between, so a mapping that reaches back can overlap
+	 * one already in the layout.  Don't extend the mapping past EOF
+	 * beyond the range either: xfs_free_eofblocks() can free blocks past
+	 * EOF without breaking the layout.
+	 */
+	error = xfs_bmapi_read(ip, offset_fsb, end_fsb - offset_fsb,
+				imap, &nimaps, XFS_BMAPI_ENTIRE);
+	if (error) {
+		xfs_iunlock(ip, lock_flags);
+		return error;
+	}
+	xfs_trim_extent(imap, offset_fsb,
+			max_t(xfs_fileoff_t, end_fsb,
+			      XFS_B_TO_FSB(mp, XFS_ISIZE(ip))) - offset_fsb);
+	*seq = xfs_iomap_inode_sequence(ip, 0);
+
+	ASSERT(imap->br_startblock != DELAYSTARTBLOCK);
+
+	if (write && imap->br_startblock == HOLESTARTBLOCK) {
+		if (offset + length > XFS_ISIZE(ip))
+			end_fsb = xfs_iomap_eof_align_last_fsb(ip, end_fsb);
+		else
+			end_fsb = min(end_fsb, imap->br_startoff +
+					       imap->br_blockcount);
+		xfs_iunlock(ip, lock_flags);
+
+		error = xfs_iomap_write_direct(ip, offset_fsb,
+				end_fsb - offset_fsb, 0, imap, seq);
+		if (error)
+			return error;
+		*update_inode = true;
+	} else {
+		xfs_iunlock(ip, lock_flags);
+
+		/*
+		 * Blocks past EOF that were allocated for buffered writes, such
+		 * as speculative preallocation, can be freed by
+		 * xfs_free_eofblocks() without breaking the layout unless the
+		 * inode is marked as preallocated. Mark it before handing them
+		 * out for writing, as for blocks allocated above.
+		 */
+		if (write && !(ip->i_diflags & XFS_DIFLAG_PREALLOC) &&
+		    imap->br_startoff + imap->br_blockcount >
+		    XFS_B_TO_FSB(mp, XFS_ISIZE(ip)))
+			*update_inode = true;
+	}
+
+	return 0;
+}
+
+/*
  * Get a layout for the pNFS client.
  */
 static int
@@ -137,10 +219,7 @@ xfs_fs_map_blocks(
 	struct xfs_inode	*ip = XFS_I(inode);
 	struct xfs_mount	*mp = ip->i_mount;
 	struct xfs_bmbt_irec	imap;
-	xfs_fileoff_t		offset_fsb, end_fsb;
 	loff_t			limit;
-	int			nimaps = 1;
-	uint			lock_flags;
 	int			error = 0;
 	u64			seq;
 	bool			update_inode = false;
@@ -203,62 +282,10 @@ xfs_fs_map_blocks(
 	 */
 	xfs_free_posteof_delalloc(ip);
 
-	end_fsb = XFS_B_TO_FSB(mp, (xfs_ufsize_t)offset + length);
-	offset_fsb = XFS_B_TO_FSBT(mp, offset);
-
-	lock_flags = xfs_ilock_data_map_shared(ip);
-	/*
-	 * Map to the end of the extent that covers the start of the range,
-	 * so that a client doing I/O in pieces gets a layout it can use for
-	 * the pieces that follow.  Never map anything before the start of
-	 * the range: nfsd calls in here once per extent of a LAYOUTGET, for
-	 * the range that is left after the previous extent, and the mapping
-	 * can change in between, so a mapping that reaches back can overlap
-	 * one already in the layout.  Don't extend the mapping past EOF
-	 * beyond the range either: xfs_free_eofblocks() can free blocks past
-	 * EOF without breaking the layout.
-	 */
-	error = xfs_bmapi_read(ip, offset_fsb, end_fsb - offset_fsb,
-				&imap, &nimaps, XFS_BMAPI_ENTIRE);
-	if (error) {
-		xfs_iunlock(ip, lock_flags);
+	error = xfs_fs_map_extent(ip, offset, length, write, &imap, &seq,
+			&update_inode);
+	if (error)
 		goto out_unlock;
-	}
-	xfs_trim_extent(&imap, offset_fsb,
-			max_t(xfs_fileoff_t, end_fsb,
-			      XFS_B_TO_FSB(mp, XFS_ISIZE(ip))) - offset_fsb);
-	seq = xfs_iomap_inode_sequence(ip, 0);
-
-	ASSERT(imap.br_startblock != DELAYSTARTBLOCK);
-
-	if (write && imap.br_startblock == HOLESTARTBLOCK) {
-		if (offset + length > XFS_ISIZE(ip))
-			end_fsb = xfs_iomap_eof_align_last_fsb(ip, end_fsb);
-		else
-			end_fsb = min(end_fsb, imap.br_startoff +
-					       imap.br_blockcount);
-		xfs_iunlock(ip, lock_flags);
-
-		error = xfs_iomap_write_direct(ip, offset_fsb,
-				end_fsb - offset_fsb, 0, &imap, &seq);
-		if (error)
-			goto out_unlock;
-		update_inode = true;
-	} else {
-		xfs_iunlock(ip, lock_flags);
-
-		/*
-		 * Blocks past EOF that were allocated for buffered writes, such
-		 * as speculative preallocation, can be freed by
-		 * xfs_free_eofblocks() without breaking the layout unless the
-		 * inode is marked as preallocated. Mark it before handing them
-		 * out for writing, as for blocks allocated above.
-		 */
-		if (write && !(ip->i_diflags & XFS_DIFLAG_PREALLOC) &&
-		    imap.br_startoff + imap.br_blockcount >
-		    XFS_B_TO_FSB(mp, XFS_ISIZE(ip)))
-			update_inode = true;
-	}
 
 	if (update_inode) {
 		error = xfs_fs_map_update_inode(ip);

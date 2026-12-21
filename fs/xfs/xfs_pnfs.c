@@ -144,6 +144,8 @@ xfs_fs_map_extent(
 	uint			lock_flags;
 	int			error;
 
+	xfs_assert_ilocked(ip, XFS_IOLOCK_EXCL | XFS_MMAPLOCK_EXCL);
+
 	end_fsb = XFS_B_TO_FSB(mp, (xfs_ufsize_t)offset + length);
 	offset_fsb = XFS_B_TO_FSBT(mp, offset);
 
@@ -152,12 +154,12 @@ xfs_fs_map_extent(
 	 * Map to the end of the extent that covers the start of the range,
 	 * so that a client doing I/O in pieces gets a layout it can use for
 	 * the pieces that follow.  Never map anything before the start of
-	 * the range: nfsd calls in here once per extent of a LAYOUTGET, for
-	 * the range that is left after the previous extent, and the mapping
-	 * can change in between, so a mapping that reaches back can overlap
-	 * one already in the layout.  Don't extend the mapping past EOF
-	 * beyond the range either: xfs_free_eofblocks() can free blocks past
-	 * EOF without breaking the layout.
+	 * the range: the blocks allocated for the previous extent of the
+	 * layout can have merged with the extent that starts here, so a
+	 * mapping that reaches back can overlap one already in the layout.
+	 * Don't extend the mapping past EOF beyond the range either:
+	 * xfs_free_eofblocks() can free blocks past EOF without breaking the
+	 * layout.
 	 */
 	error = xfs_bmapi_read(ip, offset_fsb, end_fsb - offset_fsb,
 				imap, &nimaps, XFS_BMAPI_ENTIRE);
@@ -206,6 +208,10 @@ xfs_fs_map_extent(
 
 /*
  * Get a layout for the pNFS client.
+ *
+ * Map the range, or as much of it as fits into @iomaps, one extent after the
+ * other. The iolock and the invalidate lock are held across the loop, so that
+ * no other I/O or page fault can start between two extents.
  */
 static int
 xfs_fs_map_blocks(
@@ -219,10 +225,9 @@ xfs_fs_map_blocks(
 {
 	struct xfs_inode	*ip = XFS_I(inode);
 	struct xfs_mount	*mp = ip->i_mount;
-	struct xfs_bmbt_irec	imap;
 	loff_t			limit;
 	int			error = 0;
-	u64			seq;
+	unsigned int		nr = 0;
 	bool			update_inode = false;
 
 	if (xfs_is_shutdown(mp))
@@ -283,26 +288,44 @@ xfs_fs_map_blocks(
 	 */
 	xfs_free_posteof_delalloc(ip);
 
-	error = xfs_fs_map_extent(ip, offset, length, write, &imap, &seq,
-			&update_inode);
-	if (error)
-		goto out_unlock;
+	while (nr < *nr_iomaps) {
+		struct xfs_bmbt_irec	imap;
+		u64			seq, mapped;
 
-	if (update_inode) {
-		error = xfs_fs_map_update_inode(ip);
+		error = xfs_fs_map_extent(ip, offset, length, write, &imap,
+				&seq, &update_inode);
 		if (error)
-			goto out_unlock;
-	}
-	xfs_iunlock(ip, XFS_IOLOCK_EXCL | XFS_MMAPLOCK_EXCL);
+			break;
+		error = xfs_bmbt_to_iomap(ip, &iomaps[nr++], &imap, 0, 0, seq);
+		if (error)
+			break;
 
-	error = xfs_bmbt_to_iomap(ip, iomaps, &imap, 0, 0, seq);
-	if (!error)
-		*nr_iomaps = 1;
-	*device_generation = mp->m_generation;
-	return error;
+		mapped = XFS_FSB_TO_B(mp, imap.br_startoff +
+					  imap.br_blockcount) - offset;
+		if (mapped >= length)
+			break;
+		offset += mapped;
+		length -= mapped;
+	}
+
+	/*
+	 * Do this after an error as well. A later layout finds the blocks that
+	 * were allocated here in place, and does not force the log for them.
+	 */
+	if (update_inode) {
+		int		error2 = xfs_fs_map_update_inode(ip);
+
+		if (!error)
+			error = error2;
+	}
 out_unlock:
 	xfs_iunlock(ip, XFS_IOLOCK_EXCL | XFS_MMAPLOCK_EXCL);
-	return error;
+	if (error)
+		return error;
+
+	*nr_iomaps = nr;
+	*device_generation = mp->m_generation;
+	return 0;
 }
 
 /*

@@ -224,19 +224,17 @@ xfs_fs_map_blocks(
 		xfs_iunlock(ip, lock_flags);
 		goto out_unlock;
 	}
-	if (nimaps)
-		xfs_trim_extent(&imap, offset_fsb,
-				max_t(xfs_fileoff_t, end_fsb,
-				      XFS_B_TO_FSB(mp, XFS_ISIZE(ip))) -
-				offset_fsb);
+	xfs_trim_extent(&imap, offset_fsb,
+			max_t(xfs_fileoff_t, end_fsb,
+			      XFS_B_TO_FSB(mp, XFS_ISIZE(ip))) - offset_fsb);
 	seq = xfs_iomap_inode_sequence(ip, 0);
 
-	ASSERT(!nimaps || imap.br_startblock != DELAYSTARTBLOCK);
+	ASSERT(imap.br_startblock != DELAYSTARTBLOCK);
 
-	if (write && (!nimaps || imap.br_startblock == HOLESTARTBLOCK)) {
+	if (write && imap.br_startblock == HOLESTARTBLOCK) {
 		if (offset + length > XFS_ISIZE(ip))
 			end_fsb = xfs_iomap_eof_align_last_fsb(ip, end_fsb);
-		else if (nimaps && imap.br_startblock == HOLESTARTBLOCK)
+		else
 			end_fsb = min(end_fsb, imap.br_startoff +
 					       imap.br_blockcount);
 		xfs_iunlock(ip, lock_flags);

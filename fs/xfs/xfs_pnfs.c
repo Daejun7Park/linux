@@ -330,6 +330,26 @@ xfs_fs_commit_blocks(
 
 	size = i_size_read(inode);
 	if (new_size > size) {
+		loff_t		start = round_up(size, i_blocksize(inode));
+
+		/*
+		 * A dirty folio can cover blocks past the block of the old
+		 * EOF. Once EOF moves over them, writeback would put the folio
+		 * over what the client wrote there, and the next mmap store
+		 * would take no fault to allocate its block. Write it back with
+		 * the old EOF first. That also zeroes it past the old EOF, over
+		 * a client append in that block, so only do it if a block past
+		 * the old EOF block enters EOF. A writeback error also leaves
+		 * the folio clean, and stays in the mapping for the local
+		 * writer.
+		 */
+		if (new_size > start) {
+			filemap_fdatawrite_range(inode->i_mapping, start,
+					new_size - 1);
+			filemap_fdatawait_range_keep_errors(inode->i_mapping,
+					start, new_size - 1);
+		}
+
 		update_isize = true;
 		size = new_size;
 	}

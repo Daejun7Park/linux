@@ -11,6 +11,7 @@
 #include "xfs_inode.h"
 #include "xfs_trans.h"
 #include "xfs_bmap.h"
+#include "xfs_bmap_util.h"
 #include "xfs_iomap.h"
 #include "xfs_pnfs.h"
 #include <linux/exportfs_block.h>
@@ -194,6 +195,13 @@ xfs_fs_map_blocks(
 	error = invalidate_inode_pages2(inode->i_mapping);
 	if (WARN_ON_ONCE(error))
 		goto out_unlock;
+
+	/*
+	 * Writeback can leave speculative preallocation past EOF as delalloc,
+	 * and does not come back for it without dirty data. A layout cannot
+	 * describe it.
+	 */
+	xfs_free_posteof_delalloc(ip);
 
 	end_fsb = XFS_B_TO_FSB(mp, (xfs_ufsize_t)offset + length);
 	offset_fsb = XFS_B_TO_FSBT(mp, offset);

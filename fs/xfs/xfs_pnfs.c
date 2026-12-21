@@ -399,6 +399,9 @@ xfs_fs_commit_blocks(
 		error = xfs_pnfs_validate_isize(ip, size);
 		if (error)
 			goto out_drop_iolock;
+
+		/* Delalloc without dirty data must not end up inside EOF. */
+		xfs_free_posteof_delalloc(ip);
 	}
 
 	error = xfs_trans_alloc(mp, &M_RES(mp)->tr_ichange, 0, 0, 0, &tp);

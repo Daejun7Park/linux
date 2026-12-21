@@ -1315,6 +1315,10 @@ xfs_blockgc_clear_iflag(
 
 	ASSERT((iflag & ~(XFS_IEOFBLOCKS | XFS_ICOWBLOCKS)) == 0);
 
+	/* Don't bother locking the AG if the flag is not set. */
+	if (!(ip->i_flags & iflag))
+		return;
+
 	spin_lock(&ip->i_flags_lock);
 	ip->i_flags &= ~iflag;
 	clear_tag = (ip->i_flags & (XFS_IEOFBLOCKS | XFS_ICOWBLOCKS)) == 0;

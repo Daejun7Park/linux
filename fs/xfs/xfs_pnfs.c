@@ -159,6 +159,9 @@ xfs_fs_map_blocks(
 	 */
 	xfs_ilock(ip, XFS_IOLOCK_EXCL | XFS_MMAPLOCK_EXCL);
 
+	/* Wait on dio to ensure i_size and the extent states have settled. */
+	inode_dio_wait(inode);
+
 	/*
 	 * We can't export inodes residing on the realtime device.  The realtime
 	 * device doesn't have a UUID to identify it, so the client has no way
@@ -321,6 +324,9 @@ xfs_fs_commit_blocks(
 	loff_t			size;
 
 	xfs_ilock(ip, XFS_IOLOCK_EXCL);
+
+	/* Wait on dio to ensure i_size has settled. */
+	inode_dio_wait(inode);
 
 	size = i_size_read(inode);
 	if (new_size > size) {
